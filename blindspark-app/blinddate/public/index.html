@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BlindSpark</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#fdf6f8;color:#2b1b24}
+main{max-width:440px;margin:auto;padding:20px}
+h1{color:#b0245c;margin:0 0 12px}
+input,select,textarea,button{font:inherit;width:100%;box-sizing:border-box;padding:11px;margin:5px 0;border-radius:10px;border:1px solid #d9c3cd}
+button{background:#b0245c;color:#fff;border:0;cursor:pointer}
+button.alt{background:#fff;color:#b0245c;border:1px solid #b0245c}
+label{display:block;font-size:14px;margin-top:6px}label input{width:auto;margin-right:6px}
+#log{height:240px;overflow:auto;background:#fff;border-radius:10px;padding:8px}
+.msg{padding:6px 10px;margin:4px 0;border-radius:10px;background:#eee;width:fit-content;max-width:80%;overflow-wrap:anywhere}
+.mine{background:#f8d3e2;margin-left:auto}
+img{width:72px;height:72px;object-fit:cover;border-radius:50%;vertical-align:middle;margin-right:10px}
+[hidden]{display:none!important}
+#err{color:#a00}#timer{font-size:28px;text-align:center}
+</style></head><body><main>
+<h1>BlindSpark</h1><p id="err"></p>
+
+<form id="signup" hidden>
+<input name="phone" placeholder="Mobile number (demo: no OTP)" required>
+<input name="fullName" placeholder="Full name (private)" required>
+<label>Date of birth<input name="dob" type="date" required style="width:100%"></label>
+<select name="gender" required><option value="">I am…</option><option value="woman">Woman</option><option value="man">Man</option><option value="nonbinary">Non-binary</option></select>
+<select name="seeking" required><option value="">I want to meet…</option><option value="woman">Women</option><option value="man">Men</option><option value="nonbinary">Non-binary people</option><option value="anyone">Anyone</option></select>
+<input name="nickname" placeholder="Nickname (shown to dates)" required>
+<input name="city" placeholder="City"><input name="interests" placeholder="Interests">
+<textarea name="bio" placeholder="Short bio"></textarea><input name="job" placeholder="Job or college (optional)">
+<label>Photo (hidden until you both match)<input id="photo" type="file" accept="image/*"></label>
+<p><b>ID check:</b> demo only. No ID is collected yet.</p>
+<label><input name="consent" type="checkbox" required>I accept the community rules and agree to my details being stored for this app.</label>
+<button>Create account</button>
+</form>
+
+<section id="home" hidden>
+<p id="hello"></p>
+<button id="find">Find a date</button>
+<label>Plan (demo switch, no payment)<select id="plan"><option value="free">Free: 3 a day</option><option value="premium">Premium: 6 a day + voice</option><option value="pro">Pro: 10 a day + voice + profile view</option></select></label>
+<p id="note"></p><h3>Matches</h3><div id="matches"></div>
+</section>
+
+<section id="waiting" hidden><p>Looking for someone online…</p><button id="cancel" class="alt">Cancel</button></section>
+
+<section id="date" hidden>
+<div id="timer"></div><p id="partner"></p><div id="log"></div>
+<form id="chat"><input id="body" placeholder="Say something" autocomplete="off" maxlength="500"><button>Send</button></form>
+<button type="button" id="ice" class="alt">Suggest a question</button>
+<button id="voice" class="alt">Start voice chat</button><audio id="audio" autoplay></audio>
+<button id="leave" class="alt">Leave</button><button id="report" class="alt">Report and block</button>
+</section>
+
+<section id="decide" hidden><p>Time's up. Do you want to match? Your choice is private.</p>
+<button id="yes">Match</button><button id="no" class="alt">Pass</button></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const store = { get(){ try { return sessionStorage.token || localStorage.token } catch { return null } },
+  set(t){ try { sessionStorage.token = t; localStorage.token = t } catch {} },
+  clear(){ try { sessionStorage.clear(); localStorage.removeItem('token') } catch {} } };
+let ws, tick, pc, mic, pending = [], photo = '';
+const out = m => ws.send(JSON.stringify(m));
+const show = id => ['signup','home','waiting','date','decide'].forEach(s => $(s).hidden = s !== id);
+
+function connect(){
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => { const t = store.get(); t ? out({type:'login', token:t}) : show('signup'); };
+  ws.onmessage = e => on(JSON.parse(e.data));
+  ws.onclose = () => { stopVoice(); clearInterval(tick); $('err').textContent = 'Connection lost. Refresh the page.'; };
+}
+async function on(m){
+  if (m.type === 'error') { $('err').textContent = m.error; return; }
+  $('err').textContent = '';
+  if (m.type === 'signedOut') { store.clear(); show('signup'); }
+  if (m.type === 'token') { store.set(m.token); show('home'); }
+  if (m.type === 'me') {
+    $('hello').textContent = `Hi ${m.nickname}. Dates used today: ${m.used} of ${m.limit}.`;
+    $('plan').value = m.plan;
+    $('matches').replaceChildren(...m.matches.map(x => {
+      const p = document.createElement('p');
+      if (x.photo) { const i = document.createElement('img'); i.src = x.photo; i.alt = ''; p.append(i); }
+      p.append(x.nickname); return p;
+    }));
+  }
+  if (m.type === 'waiting') show('waiting');
+  if (m.type === 'date') {
+    show('date'); $('log').replaceChildren(); $('note').textContent = '';
+    const p = m.partner;
+    $('partner').textContent = [p.nickname + ', ' + p.age, p.interests, p.city, p.job, p.bio].filter(Boolean).join(' · ');
+    $('voice').hidden = !m.voiceAllowed; $('voice').disabled = false; $('voice').textContent = 'Start voice chat';
+    const end = Date.now() + m.endsIn;
+    const draw = () => { const s = Math.max(0, Math.round((end - Date.now()) / 1000));
+      $('timer').textContent = Math.floor(s/60) + ':' + String(s%60).padStart(2,'0'); };
+    clearInterval(tick); draw(); tick = setInterval(draw, 500);
+  }
+  if (m.type === 'chat') { const d = document.createElement('div'); d.className = 'msg' + (m.mine ? ' mine' : '');
+    d.textContent = m.body; $('log').append(d); $('log').scrollTop = 1e6; }
+  if (m.type === 'suggestion') { const d = document.createElement('div'); d.className = 'msg';
+    d.textContent = '💡 Suggestion: ' + m.body; $('log').append(d); $('log').scrollTop = 1e6; }
+  if (m.type === 'voiceAsked') $('voice').textContent = 'They want to talk. Tap to accept';
+  if (m.type === 'voiceStart') startVoice(m.caller);
+  if (m.type === 'signal') signal(m.data);
+  if (m.type === 'decide') { stopVoice(); clearInterval(tick); show('decide'); $('yes').disabled = $('no').disabled = false; }
+  if (m.type === 'ended') { stopVoice(); clearInterval(tick); show('home'); $('note').textContent = m.note; }
+}
+
+async function startVoice(caller){
+  pc = new RTCPeerConnection({ iceServers:[{ urls:'stun:stun.l.google.com:19302' }] });
+  const conn = pc;
+  conn.onicecandidate = e => e.candidate && out({type:'signal', data:{candidate:e.candidate}});
+  conn.ontrack = e => $('audio').srcObject = e.streams[0];
+  mic.getTracks().forEach(t => conn.addTrack(t, mic));
+  $('voice').textContent = 'Voice chat on';
+  if (caller) { await conn.setLocalDescription(await conn.createOffer()); out({type:'signal', data:{sdp:conn.localDescription}}); }
+  const queued = pending; pending = []; for (const d of queued) await signal(d);
+}
+async function signal(d){
+  if (!pc) { pending.push(d); return; }
+  if (d.sdp) {
+    await pc.setRemoteDescription(d.sdp);
+    if (d.sdp.type === 'offer') { await pc.setLocalDescription(await pc.createAnswer()); out({type:'signal', data:{sdp:pc.localDescription}}); }
+    const queued = pending; pending = []; for (const c of queued) await signal(c);
+  } else if (d.candidate) {
+    if (!pc.remoteDescription) pending.push(d); else await pc.addIceCandidate(d.candidate);
+  }
+}
+function stopVoice(){ pc?.close(); pc = null; mic?.getTracks().forEach(t => t.stop()); mic = null; pending = []; $('audio').srcObject = null; }
+
+$('photo').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const img = new Image();
+  img.onload = () => { const s = Math.min(1, 480 / Math.max(img.width, img.height)), c = document.createElement('canvas');
+    c.width = img.width*s; c.height = img.height*s; c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    photo = c.toDataURL('image/jpeg', .8); URL.revokeObjectURL(img.src); };
+  img.src = URL.createObjectURL(f);
+};
+$('signup').onsubmit = e => { e.preventDefault(); out({ type:'register', ...Object.fromEntries(new FormData(e.target)), photo }); };
+$('chat').onsubmit = e => { e.preventDefault(); out({type:'chat', body:$('body').value}); $('body').value = ''; };
+$('ice').onclick = () => out({type:'icebreaker'});
+$('find').onclick = () => out({type:'find'});
+$('cancel').onclick = () => out({type:'cancel'});
+$('plan').onchange = e => out({type:'demoPlan', plan:e.target.value});
+$('voice').onclick = async () => {
+  try { mic = await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch { $('err').textContent = 'Microphone not available. Use localhost or HTTPS and allow access.'; return; }
+  $('voice').disabled = true; $('voice').textContent = 'Waiting for them…'; out({type:'voiceAsk'});
+};
+$('leave').onclick = () => out({type:'leave'});
+$('report').onclick = () => { const reason = prompt('What happened?'); if (reason !== null) out({type:'report', reason}); };
+$('yes').onclick = $('no').onclick = e => { $('yes').disabled = $('no').disabled = true; out({type:'choice', match:e.target.id === 'yes'}); };
+connect();
+</script></body></html>
